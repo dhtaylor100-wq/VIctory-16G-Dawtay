@@ -2030,6 +2030,16 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Whether upload buffers go to the card's memory the CPU maps
+/// (`VICTORY_UPLOAD_BAR=1`; off by default). See [`Host::upload_buffer`].
+fn upload_bar() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_BAR").is_some_and(|v| v == "1"))
+}
+
+/// Upload buffers made in the card's memory ([`upload_bar`]).
+pub(crate) static UPLOAD_BAR_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `VICTORY_BIG_BUFFERS=1` (diagnostics): every upload or shared buffer of
 /// 16 MB and more is counted by the code that asked for it, and each caller's
 /// count and bytes so far are logged at its 1st, 10th, 100th... buffer.
@@ -8667,6 +8677,19 @@ impl Host {
     #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         note_big_buffer("upload", size);
+        // In the card's memory the CPU maps, while the card has room
+        // (`VICTORY_UPLOAD_BAR=1`): upload memory is the PC's memory the card
+        // shares, which Windows holds to half the PC's RAM (7 GB of 16), and
+        // what filled it took the device down. The CPU only writes upload
+        // memory; through the bus, as it writes the PC's write-combined pages.
+        if upload_bar()
+            && self.mapped_card_memory()
+            && self.video_memory().is_some_and(|[budget, used, ..]| used + size < budget / 100 * 90)
+            && let Some(made) = self.mapped_card_buffer(size, false)
+        {
+            UPLOAD_BAR_MADE.fetch_add(1, Ordering::Relaxed);
+            return Some(made);
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
