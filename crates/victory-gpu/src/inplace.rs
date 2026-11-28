@@ -198,13 +198,30 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// Heaps opened on the title's committed page sections, by section handle,
+/// and their bytes in all. The pool is cut into sections of 128 MB
+/// (`VICTORY_POOL_CHUNK_MB`, runtime): only those that hold memory the card
+/// reads are opened, while what Windows lets the card share has room.
+static SECTION_HEAPS: std::sync::Mutex<(Vec<(usize, ID3D12Heap)>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// The most of what Windows lets the card share that opened sections may
+/// bring it to (`VICTORY_INPLACE_SHARED_PERCENT`, 60): past it windows are
+/// copied as before. With 80 the 128 MB sections windows lay in (27 of 33,
+/// 3.5 GB for 760 MB of windows) left upload buffers no room (test pool3).
+fn shared_percent() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_INPLACE_SHARED_PERCENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60).min(90)
+    })
+}
+
 /// Title memory `[start, start + len)`, which is one run of `section` from
-/// `offset` on, as a buffer placed in a heap opened on the title's own view
-/// of those pages (a part of a committed view, `OpenExistingHeapFromAddress1`).
-/// The whole section as one heap counted all of it (4.2 GB) against what
-/// Windows lets the card share at once, and upload buffers were refused 80 s
-/// in (test pool1); a part counts its own bytes. `Err` with nothing if the
-/// section is not committed whole.
+/// `offset` on, as a buffer placed in a heap opened on the whole section. A
+/// heap over a part of the title's views is refused by the driver
+/// (0x80070057); one over a 4.2 GB section counted all of it against what
+/// Windows lets the card share (test pool1). `Err` with nothing if the
+/// section is not committed whole, or opening it would take the memory the
+/// card shares past [`shared_percent`] of its budget.
 fn place_in_section(
     device: &ID3D12Device,
     section: usize,
@@ -212,22 +229,47 @@ fn place_in_section(
     start: u64,
     len: u64,
 ) -> Result<Placed, Option<windows::core::Error>> {
-    let committed = views().sections.iter().any(|s| s.0 == section && s.2);
-    let _ = offset;
-    if !committed {
+    let _ = start;
+    let size = {
+        let v = views();
+        match v.sections.iter().find(|s| s.0 == section) {
+            Some(&(_, bytes, true)) => bytes,
+            _ => return Err(None),
+        }
+    };
+    if offset + len > size {
         return Err(None);
     }
-    let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    // The 64 KiB pages around it must be the same run of views as well.
-    if !matches!(cover(at as usize, bytes as usize), Cover::Run(..)) {
-        return Err(None);
-    }
-    let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
-    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    let at = offset & !(K64 as u64 - 1);
+    let bytes = (offset + len.max(1)).next_multiple_of(K64 as u64).min(size) - at;
+    let heap = {
+        let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        match heaps.0.iter().find(|h| h.0 == section) {
+            Some((_, heap)) => heap.clone(),
+            None => {
+                let host = crate::host::host().ok_or(None)?;
+                if let Some([_, [budget, used, ..]]) = host.video_memory_groups()
+                    && used + size > budget / 100 * shared_percent()
+                {
+                    return Err(None);
+                }
+                let heap = open(device, From::Section(section)).map_err(Some)?;
+                heaps.1 += size;
+                tracing::info!(
+                    section = format_args!("{section:#x}"),
+                    mb = size >> 20,
+                    open_mb = heaps.1 >> 20,
+                    "a page section of the title opened as a heap (in place)"
+                );
+                heaps.0.push((section, heap.clone()));
+                heap
+            }
+        }
+    };
+    let buffer = place(device, &heap, at, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (offset - at);
+    Ok(Placed { buffer, heap, gpu, bias: offset - at })
 }
 
 /// What [`place_for`] gave is gone.
@@ -376,6 +418,16 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    // (Buffers placed in its heap hold the heap until they go.)
+    {
+        let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let size = views().sections.iter().find(|s| s.0 == section).map_or(0, |s| s.1);
+        let before = heaps.0.len();
+        heaps.0.retain(|h| h.0 != section);
+        if heaps.0.len() < before {
+            heaps.1 = heaps.1.saturating_sub(size);
+        }
+    }
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
