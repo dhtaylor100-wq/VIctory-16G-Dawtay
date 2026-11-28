@@ -1959,6 +1959,27 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
+/// `VICTORY_BIG_BUFFERS=1` (diagnostics): every upload or shared buffer of
+/// 16 MB and more is counted by the code that asked for it, and each caller's
+/// count and bytes so far are logged at its 1st, 10th, 100th... buffer.
+#[track_caller]
+fn note_big_buffer(kind: &'static str, size: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if size < 16 << 20 || !*ON.get_or_init(|| std::env::var_os("VICTORY_BIG_BUFFERS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static SEEN: Mutex<std::collections::BTreeMap<(&'static str, &'static str, u32), (u64, u64)>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    let at = std::panic::Location::caller();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let e = seen.entry((kind, at.file(), at.line())).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += size;
+    if e.0 == 1 || e.0.to_string().trim_end_matches('0') == "1" {
+        tracing::info!(kind, file = at.file(), line = at.line(), count = e.0, mb = e.1 >> 20, size_mb = size >> 20, "big buffer made");
+    }
+}
+
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -8570,7 +8591,9 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        note_big_buffer("upload", size);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9455,7 +9478,9 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        note_big_buffer("shared", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
