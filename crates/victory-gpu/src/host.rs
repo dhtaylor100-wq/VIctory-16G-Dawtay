@@ -376,7 +376,42 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    let ms = ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram());
+    ms.min(shared_idle_ms())
+}
+
+/// The idle time the PC's memory shared with the card allows: Windows gives
+/// the card half the PC's RAM to share (7 GB of 16), and a play that kept
+/// windows' copies for 10 s there grew from 3.9 to 7.0 GB in five minutes
+/// until upload buffers could not be made and the device was lost. Over 70 %
+/// of that budget idle copies go after 2 s, over 85 % after 1 s (never less:
+/// a handle not yet recorded is protected by that time alone). Looked at
+/// every quarter second at most.
+fn shared_idle_ms() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = moment() & 0xffff_ffff;
+    let then = AT.load(Ordering::Relaxed);
+    if then != 0 && now.saturating_sub(then) < 3 {
+        return MS.load(Ordering::Relaxed);
+    }
+    AT.store(now.max(1), Ordering::Relaxed);
+    let ms = match host().and_then(|h| h.video_memory_groups()) {
+        Some([_, [budget, used, ..]]) if budget > 0 => {
+            let percent = used.saturating_mul(100) / budget;
+            if percent >= 85 {
+                1_000
+            } else if percent >= 70 {
+                2_000
+            } else {
+                u64::MAX
+            }
+        }
+        _ => u64::MAX,
+    };
+    MS.store(ms, Ordering::Relaxed);
+    ms
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
