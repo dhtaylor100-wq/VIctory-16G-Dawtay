@@ -2110,6 +2110,17 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Over the card's share, the look sorts every texture by its last use
+    // (over 100,000 in a play): 14 ms a look, 1.2 s at worst, on the thread
+    // that submits (session vp4). It runs at most every half second.
+    if most != u64::MAX {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
