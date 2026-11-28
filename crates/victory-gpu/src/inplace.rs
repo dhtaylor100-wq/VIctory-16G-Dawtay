@@ -101,7 +101,7 @@ fn most() -> u64 {
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -137,10 +137,41 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
+    // View memory: known from the runtime without asking Windows. One run
+    // of a committed section is placed in a heap opened on the section;
+    // anything else is turned down.
+    match cover(start as usize, len as usize) {
+        Cover::None => {}
+        Cover::Run(section, offset) => {
+            if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+                STATS[6].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let host = crate::host::host()?;
+            return match place_in_section(&host.device, section, offset, start, len) {
+                Ok(placed) => {
+                    let at = if window { 0 } else { 2 };
+                    STATS[at].fetch_add(1, Ordering::Relaxed);
+                    STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+                    STATS[8].fetch_add(1, Ordering::Relaxed);
+                    Some(placed)
+                }
+                Err(None) => {
+                    STATS[4].fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                Err(Some(e)) => {
+                    if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title pages not opened in place: a copy instead");
+                    }
+                    None
+                }
+            };
+        }
+        Cover::Holes | Cover::Scattered => {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
     }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
@@ -165,6 +196,38 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             None
         }
     }
+}
+
+/// Title memory `[start, start + len)`, which is one run of `section` from
+/// `offset` on, as a buffer placed in a heap opened on the title's own view
+/// of those pages (a part of a committed view, `OpenExistingHeapFromAddress1`).
+/// The whole section as one heap counted all of it (4.2 GB) against what
+/// Windows lets the card share at once, and upload buffers were refused 80 s
+/// in (test pool1); a part counts its own bytes. `Err` with nothing if the
+/// section is not committed whole.
+fn place_in_section(
+    device: &ID3D12Device,
+    section: usize,
+    offset: u64,
+    start: u64,
+    len: u64,
+) -> Result<Placed, Option<windows::core::Error>> {
+    let committed = views().sections.iter().any(|s| s.0 == section && s.2);
+    let _ = offset;
+    if !committed {
+        return Err(None);
+    }
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    // The 64 KiB pages around it must be the same run of views as well.
+    if !matches!(cover(at as usize, bytes as usize), Cover::Run(..)) {
+        return Err(None);
+    }
+    let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
+    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    Ok(Placed { buffer, heap, gpu, bias: start - at })
 }
 
 /// What [`place_for`] gave is gone.
@@ -199,7 +262,7 @@ fn say() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed; {} of them in the title's page sections",
         s[0],
         s[1] >> 20,
         s[2],
@@ -207,7 +270,8 @@ fn say() {
         s[4],
         s[5],
         s[6],
-        s[7]
+        s[7],
+        s[8]
     );
 }
 

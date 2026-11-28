@@ -62,7 +62,43 @@ static TITLE_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new()
 /// the title starts; later calls are ignored.
 pub fn set_title_args(args: Vec<String>) {
     let _ = TITLE_ARGS.set(args);
+    keep_resident();
 }
+
+/// `VICTORY_WORKING_SET_MB=<n>`: asks Windows to keep at least that much of
+/// the process in RAM (a hard minimum working set). On a PC of 16 GB with a
+/// few hundred MB free in play, Windows trimmed the title's pages and the
+/// title faulted them back, 2,500 page faults a frame on its own threads
+/// (session vp6); with a minimum it trims the file cache and other programs
+/// first. Off unless set.
+#[cfg(windows)]
+fn keep_resident() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Some(mb) = std::env::var("VICTORY_WORKING_SET_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) else {
+        return;
+    };
+    let min = mb << 20;
+    // SAFETY: our own process.
+    let ok = unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            min,
+            min + (512 << 20),
+            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        )
+    } != 0;
+    if ok {
+        tracing::info!(mb, "working set minimum set (VICTORY_WORKING_SET_MB)");
+    } else {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "working set minimum refused (VICTORY_WORKING_SET_MB)");
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_resident() {}
 
 pub fn title_args() -> &'static [String] {
     TITLE_ARGS.get().map_or(&[], Vec::as_slice)
