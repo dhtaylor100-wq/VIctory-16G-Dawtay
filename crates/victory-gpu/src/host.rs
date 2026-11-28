@@ -384,8 +384,9 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// the card half the PC's RAM to share (7 GB of 16), and a play that kept
 /// windows' copies for 10 s there grew from 3.9 to 7.0 GB in five minutes
 /// until upload buffers could not be made and the device was lost. Over 70 %
-/// of that budget idle copies go after 2 s, over 85 % after 1 s (never less:
-/// a handle not yet recorded is protected by that time alone). Looked at
+/// of that budget idle copies go after 5 s, over 85 % after 2 s (the shortest
+/// `ram_idle_for` gives: a handle not yet recorded is protected by that time
+/// alone, and 1 s hung the card). Looked at
 /// every quarter second at most.
 fn shared_idle_ms() -> u64 {
     use std::sync::atomic::AtomicU64;
@@ -401,9 +402,9 @@ fn shared_idle_ms() -> u64 {
         Some([_, [budget, used, ..]]) if budget > 0 => {
             let percent = used.saturating_mul(100) / budget;
             if percent >= 85 {
-                1_000
-            } else if percent >= 70 {
                 2_000
+            } else if percent >= 70 {
+                5_000
             } else {
                 u64::MAX
             }
@@ -1207,7 +1208,9 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    /// Taken from [`PRELUDES`] when first needed and given back there when
+    /// the list is reset after its run (`VICTORY_MAX_PRELUDES`).
+    prelude: Mutex<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1248,6 +1251,32 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Preludes no list holds, ready for the next list that needs one. Each list
+/// kept its own for its whole life, and idle lists are kept by the hundred
+/// (`crate::list`): 850 preludes alive in a few minutes of play, each an
+/// allocator whose memory the driver keeps in the PC's memory it shares with
+/// the card (7 GB on a PC of 16, where upload buffers must fit too). A list
+/// gives its prelude back when it is reset after its run (the prelude ran
+/// just before it), so they are as many as lists recorded at once.
+static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
+/// The most preludes kept in [`PRELUDES`] (`VICTORY_MAX_PRELUDES`, 128; more
+/// are released: 32 made 12,666 in six minutes).
+fn max_preludes() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_MAX_PRELUDES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128)
+    })
+}
+
+/// Gives a prelude whose list has run back to [`PRELUDES`].
+fn give_prelude(prelude: Prelude) {
+    let mut idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.len() < max_preludes() {
+        idle.push(prelude);
+    }
+}
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -4119,10 +4148,7 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
-            }
+            let prelude = Mutex::new(if lazy_prelude() { None } else { self.make_prelude() });
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -6379,6 +6405,10 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Its prelude ran just before it, and has run (the list is reset).
+        if let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_prelude(prelude);
+        }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6752,11 +6782,12 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            *held = idle.or_else(|| host().and_then(|h| h.make_prelude()));
+        }
+        let Some((allocator, list)) = held.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited

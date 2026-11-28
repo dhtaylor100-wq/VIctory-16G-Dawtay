@@ -111,6 +111,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = borderless(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -137,6 +138,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = borderless(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -168,6 +170,26 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// `VICTORY_BORDERLESS=1`: the title's top-level window has no frame and
+/// covers the primary monitor (the swap chain stretches to it), as the
+/// borderless fullscreen the driver's frame generation (AMD Fluid Motion
+/// Frames) needs; off by default.
+fn borderless(parent: HWND, style: u32, x: i32, y: i32, width: i32, height: i32) -> (u32, i32, i32, i32, i32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BORDERLESS").is_some_and(|v| v == "1"));
+    if !on || !parent.is_null() || style & wm::WS_CHILD != 0 {
+        return (style, x, y, width, height);
+    }
+    // SAFETY: plain queries.
+    let (w, h) = unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) };
+    if w <= 0 || h <= 0 {
+        return (style, x, y, width, height);
+    }
+    let style = wm::WS_POPUP | (style & wm::WS_VISIBLE);
+    tracing::info!(w, h, "title window borderless over the monitor (VICTORY_BORDERLESS)");
+    (style, 0, 0, w, h)
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {

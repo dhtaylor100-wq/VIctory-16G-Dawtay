@@ -349,6 +349,99 @@ unsafe impl Send for Upload {}
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
+/// Blocks of windows of title memory: in the PC's memory shared with the card
+/// (`[0]`) and in the card's memory the CPU maps (`[1]`). A window had a buffer
+/// of its own, and the card read one 9 to 25 s after it was freed, through an
+/// address nothing of ours was seen to hold: the page fault lost the device
+/// (sessions dred3, grave2). In a block the memory stays mapped while the
+/// block lives: such a late read finds old bytes, or another window's.
+/// Empty blocks past [`WINDOW_SPARE`] are let go.
+static WINDOWS: [Mutex<Pool<ID3D12Heap>>; 2] = [Mutex::new(Pool::new(WINDOW_SPARE)), Mutex::new(Pool::new(WINDOW_SPARE))];
+const WINDOW_SPARE: usize = 4;
+
+/// Whether windows are cut from blocks (`VICTORY_WINDOW_BLOCKS`, on; `0`: each
+/// its own buffer, as before).
+fn window_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_BLOCKS").is_none_or(|v| v != "0"))
+}
+
+/// A mapped buffer of `bytes` for a window, cut from a block ([`WINDOWS`]):
+/// `mapped` in the card's memory, else in the PC's (write-back); shaders may
+/// write it. `None`: not pooled (too large) or the host refused.
+pub(crate) fn window_buffer(device: &ID3D12Device, bytes: u64, mapped: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    const ALIGN: u64 = 64 << 10;
+    if !window_blocks() || bytes == 0 || bytes > BLOCK / 2 {
+        return None;
+    }
+    let len = bytes.div_ceil(ALIGN) * ALIGN;
+    let pool = &WINDOWS[usize::from(mapped)];
+    let properties = if mapped {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    };
+    let (piece, heap, _) = lock(pool).take(len, ALIGN, now(), || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: properties,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, mapped, "no block of window memory");
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+        {
+            tracing::warn!(error = %e, "a block of window memory is not resident");
+            return None;
+        }
+        heap
+    })?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the piece is no one else's; the heap lives while a piece of it
+    // is taken; a buffer in a CPU-visible heap is mapped.
+    let result = unsafe {
+        device
+            .CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            .and_then(|()| made.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+    };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            give_back_to(&made, piece, pool, false);
+            Some((made, data.cast()))
+        }
+        (result, _) => {
+            if let Err(e) = result {
+                tracing::warn!(error = %e, bytes, mapped, "no window buffer in a block");
+            }
+            lock(pool).give(piece, now());
+            None
+        }
+    }
+}
+
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -416,6 +509,9 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// The pool the piece goes back to, and whether it is counted in [`HELD`].
+    pool: &'static Mutex<Pool<ID3D12Heap>>,
+    held: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -452,8 +548,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if gone.held {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            }
+            lock(gone.pool).give(gone.piece, now());
         }
         left
     }
@@ -480,8 +578,14 @@ fn made_now(texture: &ID3D12Resource) {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+    give_back_to(texture, piece, &TEXTURES, true);
+}
+
+/// [`give_back_with`] into `pool`.
+fn give_back_to(texture: &ID3D12Resource, piece: Piece, pool: &'static Mutex<Pool<ID3D12Heap>>, held: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made =
+        Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pool, held }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {

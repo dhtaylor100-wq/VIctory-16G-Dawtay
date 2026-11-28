@@ -516,7 +516,11 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    let made = if host.mapped_card_memory() {
+        crate::pool::window_buffer(&host.device, size, true).or_else(|| host.mapped_card_buffer(size, true))
+    } else {
+        None
+    };
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -2835,13 +2839,48 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    let now = std::time::Instant::now();
+    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+        grave.push_back((now, shadow));
     }
+    // Those let go long enough ago: freed at once unless a submission is
+    // running after all.
+    // (Or the oldest, while they hold more than `GRAVE_MOST`: a play let go
+    // windows by hundreds of MB at a time, and kept 30 s they filled the PC's
+    // memory shared with the card.)
+    const GRAVE_MOST: u64 = 768 << 20;
+    let grace = std::time::Duration::from_millis(grace_ms());
+    let mut held: u64 = grave.iter().map(|(_, s)| s.len).sum();
+    while grave
+        .front()
+        .is_some_and(|(at, _)| now.duration_since(*at) >= grace || held > GRAVE_MOST)
+    {
+        if let Some((_, shadow)) = grave.pop_front() {
+            held -= shadow.len;
+            crate::host::retire(shadow);
+        }
+    }
+}
+
+/// Windows let go, kept [`grace_ms`] before they are freed. A window nothing
+/// named any more (no list, no slot) was read by the card 9 s after it was
+/// freed, at a host address no slot reached, and the device was lost to the
+/// page fault (session dred3, 2026-11-28): something of ours still had its
+/// address. Kept a while, such a late read finds the old bytes instead.
+static GRAVE: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, Arc<Shadow>)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Milliseconds a window let go is kept before it is freed
+/// (`VICTORY_WINDOW_GRACE_MS`, 0: freed at once; windows lie in blocks now,
+/// `crate::pool::window_buffer`, which a late read finds mapped).
+fn grace_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_GRACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -5302,7 +5341,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let host = host()?;
+    let (buffer, data) = crate::pool::window_buffer(&host.device, len, false).or_else(|| host.shared_buffer(len))?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
