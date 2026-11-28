@@ -395,7 +395,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// `ram_idle_for` gives: a handle not yet recorded is protected by that time
 /// alone, and 1 s hung the card). Looked at
 /// every quarter second at most.
-fn shared_idle_ms() -> u64 {
+pub(crate) fn shared_idle_ms() -> u64 {
     use std::sync::atomic::AtomicU64;
     static AT: AtomicU64 = AtomicU64::new(0);
     static MS: AtomicU64 = AtomicU64::new(u64::MAX);

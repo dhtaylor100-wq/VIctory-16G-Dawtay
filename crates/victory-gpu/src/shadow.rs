@@ -2833,7 +2833,7 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -2875,6 +2875,28 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(shadow);
         }
     }
+}
+
+/// How long a window must have been idle to be let go: 20 s, or what the PC's
+/// memory shared with the card allows while it fills
+/// ([`crate::host::shared_idle_ms`]). It was the PC's free RAM's rule, 2 s on
+/// a PC of 16 GB that has a few hundred MB free in play: 97,630 windows (87 GB)
+/// let go and copied again in 14 minutes, most of them in the card's memory
+/// (`window_mapped_for`), where letting go frees no RAM (session vp6).
+/// `VICTORY_WINDOW_IDLE_MS` sets the 20 s.
+fn windows_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let set = *MS.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    // Unset: the PC's free RAM's rule, as before. Kept 20 s on a PC of 16 GB,
+    // windows filled the memory shared with the card, the shared rule let
+    // them go faster still (21,756 in six minutes) and page faults went from
+    // 2,600 a frame to 6,200 (test idle20): that is for a PC with RAM to spare.
+    if set == 0 {
+        return crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    }
+    set.min(crate::host::shared_idle_ms())
 }
 
 /// Windows let go, kept [`grace_ms`] before they are freed. A window nothing
