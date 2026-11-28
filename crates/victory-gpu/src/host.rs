@@ -156,13 +156,20 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
+    // From `VICTORY_TEXTURE_KEEP_PERCENT` (78) of the budget on, down to 3
+    // points under it; 7 over it, quickly. (They were 88, 85 and 95: textures
+    // then held the card above the 80 % windows need, `shadow::window_mapped_for`.)
+    static FROM: OnceLock<u64> = OnceLock::new();
+    let from = *FROM.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_KEEP_PERCENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(78).clamp(40, 90)
+    });
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    if used < share(from) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    } else if used < share(from + 7) {
+        (IDLE_MS, used - share(from - 3))
     } else {
-        (SHORT_MS, used - share(85))
+        (SHORT_MS, used - share(from - 3))
     }
 }
 
@@ -10741,11 +10748,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
+        assert_eq!(vram_keep(100 * gib, 77 * gib).0, 600_000);
+        // Past 78 %: the longest idle ones, enough to come down to 75 %.
+        let (ms, bytes) = vram_keep(100 * gib, 80 * gib);
         assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 45 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 
