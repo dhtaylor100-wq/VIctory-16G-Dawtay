@@ -386,8 +386,8 @@ fn our_upscale() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_UPSCALE").map_or(true, |v| v.trim() != "0"))
 }
 
-/// The GPU side's upscale: `(list, output, colour, jitter x, jitter y, render width, render height)`.
-type Upscale = extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, f32, f32, u32, u32) -> bool;
+/// The GPU side's upscale: `(list, output, colour, motion vectors, jitter x, jitter y, motion vector scale x, y, render width, render height)`.
+type Upscale = extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, f32, f32, f32, f32, u32, u32) -> bool;
 static FFX_UPSCALE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Set by the runtime: the function that records [`our_upscale`]'s resampling.
@@ -410,7 +410,13 @@ extern "C" fn ffx_dispatch_ours(context: *mut *mut std::ffi::c_void, desc: *cons
             let up: Upscale = unsafe { std::mem::transmute(f) };
             let (jx, jy) = (f32::from_bits(w[45] as u32), f32::from_bits((w[45] >> 32) as u32));
             let (rw, rh) = (w[47] as u32, (w[47] >> 32) as u32);
-            let done = up(w[2] as *mut _, w[39] as *mut _, w[3] as *mut _, jx, jy, rw, rh);
+            let (mx, my) = (f32::from_bits(w[46] as u32), f32::from_bits((w[46] >> 32) as u32));
+            let done = up(w[2] as *mut _, w[39] as *mut _, w[3] as *mut _, w[15] as *mut _, jx, jy, mx, my, rw, rh);
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 600 == 300 && n < 6000 {
+                tracing::info!(n, jx, jy, mx, my, "VICTORY_UPSCALE: jitter and motion vector scale the title gives");
+            }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::info!(done, jx, jy, rw, rh, "VICTORY_UPSCALE: the title's FSR 4 upscale replaced by our own resampling: the first"));
             return 0;

@@ -998,30 +998,35 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 /// the loader): `src`, rendered over `rw` x `rh` texels, resampled into
 /// all of `dst` on list `this` (`crate::upscale`).
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn ffx_upscale(
     this: *mut std::ffi::c_void,
     dst: *mut std::ffi::c_void,
     src: *mut std::ffi::c_void,
+    motion: *mut std::ffi::c_void,
     jx: f32,
     jy: f32,
+    mx: f32,
+    my: f32,
     rw: u32,
     rh: u32,
 ) -> bool {
-    let (this, dst, src) = (this as This, dst as This, src as This);
+    let (this, dst, src, motion) = (this as This, dst as This, src as This, motion as This);
     if this.is_null() || dst.is_null() || src.is_null() {
         return false;
     }
     let size = rw.min(0xffff) | rh.min(0xffff) << 16;
     if thin::on() {
-        thin::record_upscale(this, dst, src, jx, jy, size);
+        thin::record_upscale(this, dst, src, motion, jx, jy, mx, my, size);
     } else {
-        upscale(this, dst, src, jx, jy, size);
+        upscale(this, dst, src, motion, jx, jy, mx, my, size);
     }
     true
 }
 
 #[cfg(windows)]
-fn upscale(this: This, dst: This, src: This, jx: f32, jy: f32, size: u32) {
+#[allow(clippy::too_many_arguments)]
+fn upscale(this: This, dst: This, src: This, motion: This, jx: f32, jy: f32, mx: f32, my: f32, size: u32) {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     const UNORDERED_ACCESS: u32 = 0x8;
     let Some(list) = host_list(this) else {
@@ -1033,15 +1038,21 @@ fn upscale(this: This, dst: This, src: This, jx: f32, jy: f32, size: u32) {
     if crate::texture::title_written(from) {
         crate::texture::upload(list, src, from);
     }
+    // The motion vectors, for our temporal pass (`crate::upscale`).
+    let vectors = crate::resource::host_resource(motion);
     list.twin_use(src, false, false);
     list.twin_use(dst, false, true);
     crate::texture::card_writes(list, dst, to, None);
     crate::texture::host_written(dst);
     ensure_state(list, src, NON_PIXEL_SHADER_RESOURCE);
+    if vectors.is_some() {
+        list.twin_use(motion, false, false);
+        ensure_state(list, motion, NON_PIXEL_SHADER_RESOURCE);
+    }
     ensure_state(list, dst, UNORDERED_ACCESS);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("our upscale of {src:?} into {dst:?}"));
-    if crate::upscale::record(list, to, from, [jx, jy], size) {
+    if crate::upscale::record(list, to, from, vectors, [jx, jy], [mx, my], size) {
         // Our heap, root signature and pipeline are on the host list now:
         // what the title set, again.
         // SAFETY: the title passes one of our lists; recorded by one thread

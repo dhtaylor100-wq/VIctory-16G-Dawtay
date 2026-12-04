@@ -447,12 +447,13 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
-    UPSCALE upscale = super::upscale, (dst: This, src: This, jx: f32, jy: f32, size: u32);
+    UPSCALE upscale = super::upscale, (dst: This, src: This, motion: This, jx: f32, jy: f32, mx: f32, my: f32, size: u32);
 }
 
 /// [`super::ffx_upscale`] on a list whose calls are written down.
-pub(crate) fn record_upscale(this: This, dst: This, src: This, jx: f32, jy: f32, size: u32) {
-    upscale(this, dst, src, jx, jy, size);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_upscale(this: This, dst: This, src: This, motion: This, jx: f32, jy: f32, mx: f32, my: f32, size: u32) {
+    upscale(this, dst, src, motion, jx, jy, mx, my, size);
 }
 
 const fn after(n: u64) -> u64 {
