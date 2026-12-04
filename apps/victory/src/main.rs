@@ -141,7 +141,8 @@ enum Command {
         #[arg(long)]
         execute: bool,
         /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        /// (`VICTORY_CONSOLE=series-s` changes the default.)
+        #[arg(long, value_enum, default_value_t = default_console())]
         console: Console,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
@@ -168,7 +169,47 @@ enum Console {
     SeriesS,
 }
 
+/// The console model when `--console` is not given: `VICTORY_CONSOLE`
+/// (`series-s` or `series-x`), else Series X.
+fn default_console() -> Console {
+    match std::env::var("VICTORY_CONSOLE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Ok("series-s" | "s") => Console::SeriesS,
+        _ => Console::SeriesX,
+    }
+}
+
+/// `victory-settings.txt` beside the program: `NAME=value` lines (`#` starts
+/// a comment), each set as an environment variable unless it is set
+/// already. For launchers that start the program themselves, where a
+/// script's `set` lines would not be run.
+fn settings_beside() {
+    let Some(file) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("victory-settings.txt"))) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("set ").map_or(line, str::trim);
+        let line = line.trim_matches('"');
+        if line.is_empty() || line.starts_with('#') || line.starts_with("rem ") {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim().trim_matches('"'));
+        if name.is_empty() || std::env::var_os(name).is_some() {
+            continue;
+        }
+        // SAFETY: at the start of `main`, before any thread of ours runs.
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
 fn main() -> Result<()> {
+    settings_beside();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
