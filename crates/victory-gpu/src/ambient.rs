@@ -113,6 +113,14 @@ fn air() -> f32 {
 }
 
 /// Strength and radius of the creases' shade.
+/// How far the title's own light may stray in colour from the estimate's, as
+/// the estimate's share of the bound's colour (`VICTORY_AMBIENT_HUE`, 0.5;
+/// 0: not bounded by colour).
+fn hue() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_HUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.5f32).clamp(0.0, 1.0))
+}
+
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -137,7 +145,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float hue;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -326,6 +334,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+    // Bounded by colour as well: blocks of other memory that were dim but of
+    // one strong hue passed the bound on brightness alone, and foliage lit by
+    // them turned red, green or violet in patches (`VICTORY_AMBIENT_HUE=0`:
+    // not bounded so).
+    if (hue > 0.0) {
+        float3 grey = dot(found, LUMA);
+        was = min(was, most * lerp(grey, found, hue) + 1e-6);
+    }
     light[p] = pack(max(was, found));
 }
 #endif
@@ -461,6 +477,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
+    words[11] = hue().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

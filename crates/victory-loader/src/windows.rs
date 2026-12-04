@@ -375,6 +375,56 @@ extern "C" fn ffx_query_log(context: *mut *mut std::ffi::c_void, desc: *mut std:
     r
 }
 
+/// Our own upscale in place of the title's FidelityFX one
+/// (`VICTORY_UPSCALE`, on unless `0`): FSR 4's passes need pipelines the host
+/// cannot make (see `VICTORY_NO_FSR`), and what they left made trails behind
+/// everything that moved. The provider's other calls stay its own (they tell
+/// the title its jitter); each upscale dispatch is a resampling of the colour
+/// into the output, recorded on the title's list by the GPU side.
+fn our_upscale() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UPSCALE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The GPU side's upscale: `(list, output, colour, jitter x, jitter y, render width, render height)`.
+type Upscale = extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, f32, f32, u32, u32) -> bool;
+static FFX_UPSCALE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Set by the runtime: the function that records [`our_upscale`]'s resampling.
+pub fn set_ffx_upscale(f: usize) {
+    FFX_UPSCALE.store(f, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `FFX_API_DISPATCH_DESC_TYPE_UPSCALE`.
+const FFX_DISPATCH_UPSCALE: u64 = 0x1_0001;
+
+extern "C" fn ffx_dispatch_ours(context: *mut *mut std::ffi::c_void, desc: *const std::ffi::c_void) -> u32 {
+    let f = FFX_UPSCALE.load(std::sync::atomic::Ordering::Relaxed);
+    if f != 0 && !desc.is_null() {
+        // SAFETY: the title's description: header (type, next), the list,
+        // seven resources of six words (colour first, output last), then
+        // jitter, motion vector scale, render size, upscale size.
+        let w = unsafe { std::slice::from_raw_parts(desc as *const u64, 49) };
+        if w[0] == FFX_DISPATCH_UPSCALE {
+            // SAFETY: the signature `set_ffx_upscale` was given.
+            let up: Upscale = unsafe { std::mem::transmute(f) };
+            let (jx, jy) = (f32::from_bits(w[45] as u32), f32::from_bits((w[45] >> 32) as u32));
+            let (rw, rh) = (w[47] as u32, (w[47] >> 32) as u32);
+            let done = up(w[2] as *mut _, w[39] as *mut _, w[3] as *mut _, jx, jy, rw, rh);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!(done, jx, jy, rw, rh, "VICTORY_UPSCALE: the title's FSR 4 upscale replaced by our own resampling: the first"));
+            return 0;
+        }
+    }
+    let real = FFX_REAL[2].load(std::sync::atomic::Ordering::Relaxed);
+    if real == 0 {
+        return 0;
+    }
+    // SAFETY: the loader's export of this signature.
+    let real: FfxDispatch = unsafe { std::mem::transmute(real) };
+    real(context, desc)
+}
+
 fn ffx_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -389,6 +439,20 @@ fn no_fsr() -> bool {
 
 impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        if our_upscale()
+            && !no_fsr()
+            && dll.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox.dll")
+            && let ImportSymbol::Name { name, .. } = symbol
+            && name == "ffxDispatch"
+            && let Some(real) = self
+                .dlls
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(dll))
+                .and_then(|(_, image)| image.export_symbol(symbol))
+        {
+            FFX_REAL[2].store(real, std::sync::atomic::Ordering::Relaxed);
+            return Resolution::Found { address: ffx_dispatch_ours as *const () as usize, provenance: Provenance::Title };
+        }
         if ffx_log()
             && dll.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox.dll")
             && let ImportSymbol::Name { name, .. } = symbol

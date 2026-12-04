@@ -994,6 +994,63 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _ = (this, dst, src);
 }
 
+/// The title's FidelityFX upscale dispatch, done by us (`VICTORY_UPSCALE`,
+/// the loader): `src`, rendered over `rw` x `rh` texels, resampled into
+/// all of `dst` on list `this` (`crate::upscale`).
+#[cfg(windows)]
+pub extern "C" fn ffx_upscale(
+    this: *mut std::ffi::c_void,
+    dst: *mut std::ffi::c_void,
+    src: *mut std::ffi::c_void,
+    jx: f32,
+    jy: f32,
+    rw: u32,
+    rh: u32,
+) -> bool {
+    let (this, dst, src) = (this as This, dst as This, src as This);
+    if this.is_null() || dst.is_null() || src.is_null() {
+        return false;
+    }
+    let size = rw.min(0xffff) | rh.min(0xffff) << 16;
+    if thin::on() {
+        thin::record_upscale(this, dst, src, jx, jy, size);
+    } else {
+        upscale(this, dst, src, jx, jy, size);
+    }
+    true
+}
+
+#[cfg(windows)]
+fn upscale(this: This, dst: This, src: This, jx: f32, jy: f32, size: u32) {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let Some(list) = host_list(this) else {
+        return;
+    };
+    let (Some(to), Some(from)) = (crate::resource::host_resource(dst), crate::resource::host_resource(src)) else {
+        return;
+    };
+    if crate::texture::title_written(from) {
+        crate::texture::upload(list, src, from);
+    }
+    list.twin_use(src, false, false);
+    list.twin_use(dst, false, true);
+    crate::texture::card_writes(list, dst, to, None);
+    crate::texture::host_written(dst);
+    ensure_state(list, src, NON_PIXEL_SHADER_RESOURCE);
+    ensure_state(list, dst, UNORDERED_ACCESS);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("our upscale of {src:?} into {dst:?}"));
+    if crate::upscale::record(list, to, from, [jx, jy], size) {
+        // Our heap, root signature and pipeline are on the host list now:
+        // what the title set, again.
+        // SAFETY: the title passes one of our lists; recorded by one thread
+        // at a time.
+        let title = unsafe { &*this.cast::<List>() };
+        title.state.lock().unwrap_or_else(|e| e.into_inner()).replay(list);
+    }
+}
+
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
     copy_resource(this, dst, src);
 }
