@@ -1,3 +1,79 @@
+<p align="center"><img src="apps/victory/icon/icon.png" width="128" alt="16GB build icon"></p>
+
+# VIctory 16 GB build
+
+A build of [VIctory](https://github.com/Marvisak/VIctory) tuned to run an Xbox
+Series title on a PC with **16 GB of system RAM**, from files you supply.
+
+**This repository contains no game files, code or assets.** You need your own
+copy of the game. Not affiliated with or endorsed by the game's developer or
+publisher.
+
+## What to expect (honestly)
+
+Tested on one PC: Ryzen 7 9700X, Radeon RX 6800 XT (16 GB, Smart Access Memory
+on), **16 GB RAM**, Windows 11, game files on an SSD.
+
+- **15-23 fps** without frame generation (16-19 fps median in logged test runs);
+  roughly 30-45 fps on screen with AMD Fluid Motion Frames.
+- Driving around the map, a mission, shooting and basic tasks for 10+ minutes.
+- **It stutters** (worst hitch in tests 0.13-0.38 s, down from 0.8-1.3 s) and
+  **it glitches** (some odd textures and approximated lighting).
+- Series S picture: 720p inside, upscaled to 1080p. Softer than Series X, but no
+  streaks or smearing on moving things.
+
+## What this build adds
+
+Starting point: a fork that booted on a 16 GB PC but crashed (out of memory,
+GPU faults) before it reached the world. Added here, over weeks of testing:
+
+- Out-of-memory and GPU crash fixes (texture memory cap, freed-memory GPU
+  faults, the 0 fps stall at area transitions).
+- Memory management for 16 GB: buffers in the card's memory (Smart Access
+  Memory), pooled and capped GPU-shared memory, throttled texture sweeps, a
+  reworked texture/buffer split of the card. GPU-shared RAM 6.5+ GB -> 3.6-4.7 GB.
+- Stutters: hitches from 1-2 s down to 0.1-0.4 s.
+- Its own upscaler in place of the game's FSR 4, whose machine-learned passes
+  cannot run here and left trails behind everything that moved
+  (`crates/victory-gpu/src/upscale.rs`).
+- A fix for rainbow-coloured light patches on foliage (`VICTORY_AMBIENT_HUE`).
+- Borderless fullscreen for frame generation; `victory-settings.txt` beside the
+  exe for launchers that start it themselves.
+
+## Run it
+
+Download the zip from **Releases**. In VILauncher: *Import a project* -> paste
+this repository's link, or *Build ZIP* -> the downloaded zip. By hand:
+
+```
+victory.exe run "<your dump>\game_scarlett_master.exe" --execute
+```
+
+All tuning is in `victory-settings.txt` next to `victory.exe` (one `NAME=value`
+per line); the zip's README.txt lists the knobs. Needs Windows x64, an AVX2 CPU,
+a D3D12 GPU with shader model 6.6 and mesh shaders (tested on AMD RDNA 2), and
+Resizable BAR / Smart Access Memory on. Close other programs while playing.
+
+## Build it
+
+Pinned Rust toolchain (`rust-toolchain.toml`) and the MSVC build tools:
+
+```
+cargo build --release --locked -p victory --features diagnostics
+```
+
+The emulator logs where each frame's time and memory go, once a second; that
+is how this build was tuned, with an AI coding assistant, and how you can keep
+going.
+
+## Upstream
+
+Built on [VIctory](https://github.com/Marvisak/VIctory) and the codec_d /
+cool_fox AMD fork of it (their notes follow below; contributors are credited
+in the source). GPL-3.0-or-later.
+
+---
+
 # VIctory on an RX 7900 XTX
 
 ## Run the codec_d Windows build
