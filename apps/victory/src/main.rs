@@ -182,6 +182,9 @@ fn default_console() -> Console {
 /// a comment), each set as an environment variable unless it is set
 /// already. For launchers that start the program themselves, where a
 /// script's `set` lines would not be run.
+/// The repository's `victory-settings.txt`, as it was when this was built.
+const BUILT_SETTINGS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../victory-settings.txt"));
+
 fn settings_beside() {
     // Beside the program, else at the root of the source tree it was built
     // in (the folder with `.victory-root`: a build made from the repository,
@@ -199,9 +202,10 @@ fn settings_beside() {
             break;
         }
     }
-    let Some(text) = text else {
-        return;
-    };
+    // Else the settings the program was built with (the repository's
+    // `victory-settings.txt`): a launcher that builds the repository may put
+    // the program anywhere (VILauncher: its own target folder).
+    let text = text.unwrap_or_else(|| BUILT_SETTINGS.to_string());
     for line in text.lines() {
         let line = line.trim();
         let line = line.strip_prefix("set ").map_or(line, str::trim);
