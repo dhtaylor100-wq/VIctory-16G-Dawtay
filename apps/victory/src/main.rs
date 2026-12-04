@@ -183,10 +183,23 @@ fn default_console() -> Console {
 /// already. For launchers that start the program themselves, where a
 /// script's `set` lines would not be run.
 fn settings_beside() {
-    let Some(file) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("victory-settings.txt"))) else {
+    // Beside the program, else at the root of the source tree it was built
+    // in (the folder with `.victory-root`: a build made from the repository,
+    // as launchers that import it do, runs from `targetelease`).
+    let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let Ok(text) = std::fs::read_to_string(&file) else {
+    let mut text = None;
+    for dir in exe.ancestors().skip(1) {
+        if let Ok(t) = std::fs::read_to_string(dir.join("victory-settings.txt")) {
+            text = Some(t);
+            break;
+        }
+        if dir.join(".victory-root").is_file() {
+            break;
+        }
+    }
+    let Some(text) = text else {
         return;
     };
     for line in text.lines() {
