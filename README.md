@@ -22,6 +22,15 @@ on), **16 GB RAM**, Windows 11, game files on an SSD.
 - Series S picture: 720p inside, upscaled to 1080p. Softer than Series X, but no
   streaks or smearing on moving things.
 
+| Memory (this build, measured) | |
+|---|---|
+| System RAM | **16 GB is enough**: about 9-10 GB of it in use by the game at the peak |
+| Committed memory | 23-25 GB, most of it in the page file: leave Windows' page file on (system managed, on an SSD) |
+| Graphics card | 16 GB card, about 13-14 GB used; Resizable BAR / Smart Access Memory on |
+
+The "40-46 GB / 64 GB recommended" figures further down are upstream's, for
+their build on a 64 GB PC with the Series X profile; they do not apply here.
+
 ## What this build adds
 
 Starting point: a fork that booted on a 16 GB PC but crashed (out of memory,
@@ -98,7 +107,7 @@ one PC, without giving up the picture. It is not there yet.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands (2026-11-25)
+## Where it stands (2026-11-25) - upstream's numbers, not this build's
 
 Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
 RX 7900 XTX, 1440p, the Series X profile.
@@ -112,7 +121,7 @@ RX 7900 XTX, 1440p, the Series X profile.
 | Outdoors on foot, the camp | 60-90 ms |
 | Flying | 42-57 ms |
 | Longest session so far | 41 minutes, no crash |
-| Memory | 40-46 GB of private memory: **64 GB of RAM recommended** |
+| Memory | 40-46 GB of private memory: 64 GB of RAM recommended (upstream build; the 16 GB build above needs 16 GB) |
 
 It started at 280 ms a frame in the same scenes two days earlier.
 
