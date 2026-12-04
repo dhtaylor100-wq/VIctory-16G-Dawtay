@@ -11,10 +11,11 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer C : register(b0) { float sharp; uint bicubic; float pad0; float pad1; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -23,13 +24,65 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+float2 size_of(Texture2D<float4> t) { uint w, h; t.GetDimensions(w, h); return float2(w, h); }
+// Catmull-Rom from nine bilinear taps.
+float4 cubic(Texture2D<float4> t, float2 uv) {
+    float2 size = size_of(t);
+    float2 pos = uv * size;
+    float2 c = floor(pos - 0.5) + 0.5;
+    float2 f = pos - c;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 a = (c - 1.0) / size, m = (c + w2 / w12) / size, b = (c + 2.0) / size;
+    float4 r = 0;
+    r += t.SampleLevel(smooth_, float2(a.x, a.y), 0) * (w0.x * w0.y);
+    r += t.SampleLevel(smooth_, float2(m.x, a.y), 0) * (w12.x * w0.y);
+    r += t.SampleLevel(smooth_, float2(b.x, a.y), 0) * (w3.x * w0.y);
+    r += t.SampleLevel(smooth_, float2(a.x, m.y), 0) * (w0.x * w12.y);
+    r += t.SampleLevel(smooth_, float2(m.x, m.y), 0) * (w12.x * w12.y);
+    r += t.SampleLevel(smooth_, float2(b.x, m.y), 0) * (w3.x * w12.y);
+    r += t.SampleLevel(smooth_, float2(a.x, b.y), 0) * (w0.x * w3.y);
+    r += t.SampleLevel(smooth_, float2(m.x, b.y), 0) * (w12.x * w3.y);
+    r += t.SampleLevel(smooth_, float2(b.x, b.y), 0) * (w3.x * w3.y);
+    return r;
+}
+// The scene, scaled, with contrast-adaptive sharpening: little where the
+// picture already has contrast (no halos on edges), more on soft detail.
+float3 scene_at(float2 uv) {
+    if (bicubic == 0) return scene.SampleLevel(smooth_, uv, 0).rgb;
+    float2 texel = 1.0 / size_of(scene);
+    float3 c = cubic(scene, uv).rgb;
+    if (sharp <= 0.0) return saturate(c);
+    float3 n = scene.SampleLevel(smooth_, uv + float2(0, -texel.y), 0).rgb;
+    float3 s = scene.SampleLevel(smooth_, uv + float2(0, texel.y), 0).rgb;
+    float3 e = scene.SampleLevel(smooth_, uv + float2(texel.x, 0), 0).rgb;
+    float3 w = scene.SampleLevel(smooth_, uv + float2(-texel.x, 0), 0).rgb;
+    float3 lo = min(c, min(min(n, s), min(e, w)));
+    float3 hi = max(c, max(max(n, s), max(e, w)));
+    float3 amp = sqrt(saturate(min(lo, 1.0 - hi) / max(hi, 1e-4)));
+    float3 k = -amp * lerp(1.0 / 8.0, 1.0 / 5.0, saturate(sharp));
+    float3 r = (c + (n + s + e + w) * k) / (1.0 + 4.0 * k);
+    return saturate(clamp(r, lo, hi));
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    float3 s = scene_at(v.uv);
+    float4 o = bicubic != 0 ? saturate(cubic(over, v.uv)) : over.SampleLevel(smooth_, v.uv, 0);
+    return float4(saturate(o.rgb + s * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// The sharpening of the scaled scene (`VICTORY_PRESENT_SHARP`: 0.5 unless a
+/// number is given; 0 bicubic only).
+fn present_sharpen() -> f32 {
+    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_PRESENT_SHARP").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.5).clamp(0.0, 1.0)
+    })
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -169,6 +222,11 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            // Our own filter when the planes are scaled up (`VICTORY_PRESENT_SHARP`,
+            // its strength 0.5; 0: bicubic only); the system's bilinear one at 1:1.
+            let scaled = planes[0].0.GetDesc().Width < u64::from(width);
+            let constants: [u32; 4] = [present_sharpen().to_bits(), u32::from(scaled), 0, 0];
+            list.SetGraphicsRoot32BitConstants(1, 4, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );

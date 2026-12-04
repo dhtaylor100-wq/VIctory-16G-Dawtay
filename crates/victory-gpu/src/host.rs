@@ -9133,6 +9133,10 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // Composed planes are drawn at the window's size, scaled by our own
+        // filter (`crate::compose`), not stretched by the system.
+        let (width, height) =
+            present_size((width, height), planes.is_some(), presenter.as_ref().map(|p| p.hwnd).or_else(title_window));
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -9442,6 +9446,41 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
+/// The size presented planes `texture` (width, height) are drawn at: with
+/// two planes composed (`composed`), the client size of `window` if it is
+/// bigger (`VICTORY_PRESENT_SIZE=WxH` sets one; `VICTORY_PRESENT_SHARP=0`:
+/// the planes' own size, stretched by the system as before).
+fn present_size(texture: (u32, u32), composed: bool, window: Option<HWND>) -> (u32, u32) {
+    static MODE: std::sync::OnceLock<(bool, Option<(u32, u32)>)> = std::sync::OnceLock::new();
+    let (on, asked) = *MODE.get_or_init(|| {
+        let on = std::env::var("VICTORY_PRESENT_SHARP").map_or(true, |v| v.trim() != "0");
+        let asked = std::env::var("VICTORY_PRESENT_SIZE").ok().and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        });
+        (on, asked)
+    });
+    if !composed || !on {
+        return texture;
+    }
+    if let Some((w, h)) = asked
+        && (320..=7680).contains(&w)
+        && (240..=4320).contains(&h)
+    {
+        return (w, h);
+    }
+    let Some(window) = window else {
+        return texture;
+    };
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: a window of ours; the rectangle is ours.
+    if unsafe { GetClientRect(window, &mut rect) }.is_err() {
+        return texture;
+    }
+    let (w, h) = ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32);
+    if w > texture.0 && h > texture.1 && w <= 7680 && h <= 4320 { (w, h) } else { texture }
+}
+
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
