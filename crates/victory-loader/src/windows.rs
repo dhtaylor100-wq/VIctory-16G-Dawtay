@@ -165,8 +165,263 @@ pub struct WithTitleDlls<'a> {
     pub dlls: &'a [(String, LoadedImage)],
 }
 
+/// `VICTORY_NO_FSR=1`: the title finds no FidelityFX provider. Its upscaler
+/// (FSR 4, a machine-learned model) needs pipelines made from precompiled
+/// card code that the host cannot make (`DeserializeComputePipelineStateX`,
+/// device method 0x218): most of its passes were left out, the last one ran
+/// on what they did not make, and everything that moved left a trail. The
+/// loader's four calls answer as a loader with no provider does
+/// (`FFX_API_RETURN_NO_PROVIDER`), and the context stays null.
+const FFX_NO_PROVIDER: u32 = 4;
+
+extern "C" fn ffx_create_none(context: *mut *mut std::ffi::c_void, _desc: *const std::ffi::c_void, _memory: *const std::ffi::c_void) -> u32 {
+    if !context.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *context = std::ptr::null_mut() };
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!("VICTORY_NO_FSR: a FidelityFX context refused (no provider)"));
+    FFX_NO_PROVIDER
+}
+
+extern "C" fn ffx_query_none(_context: *mut *mut std::ffi::c_void, _desc: *mut std::ffi::c_void) -> u32 {
+    FFX_NO_PROVIDER
+}
+
+extern "C" fn ffx_dispatch_none(_context: *mut *mut std::ffi::c_void, _desc: *const std::ffi::c_void) -> u32 {
+    FFX_NO_PROVIDER
+}
+
+extern "C" fn ffx_destroy_none(_context: *mut *mut std::ffi::c_void, _memory: *const std::ffi::c_void) -> u32 {
+    0
+}
+
+/// The loader's own four calls, for `VICTORY_FFX_LOG` (create, query,
+/// dispatch, destroy).
+static FFX_REAL: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+/// The chain of a FidelityFX description: each header's type, with the
+/// first words after the header.
+fn ffx_chain(desc: *const std::ffi::c_void) -> String {
+    let mut out = String::new();
+    let mut at = desc as *const u64;
+    for _ in 0..8 {
+        if at.is_null() {
+            break;
+        }
+        // SAFETY: a description the title passes: `{type: u64, next: ptr}`.
+        let (kind, next, words) = unsafe { (*at, *at.add(1) as *const u64, std::slice::from_raw_parts(at.add(2), 6).to_vec()) };
+        out.push_str(&format!("[{kind:#x} {words:x?}] "));
+        at = next;
+    }
+    out
+}
+
+type FfxCreate = extern "C" fn(*mut *mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> u32;
+type FfxQuery = extern "C" fn(*mut *mut std::ffi::c_void, *mut std::ffi::c_void) -> u32;
+
+type FfxDispatch = extern "C" fn(*mut *mut std::ffi::c_void, *const std::ffi::c_void) -> u32;
+
+extern "C" fn ffx_dispatch_log(context: *mut *mut std::ffi::c_void, desc: *const std::ffi::c_void) -> u32 {
+    // SAFETY: the loader's export of this signature.
+    let real: FfxDispatch = unsafe { std::mem::transmute(FFX_REAL[2].load(std::sync::atomic::Ordering::Relaxed)) };
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 && !desc.is_null() {
+        // SAFETY: the title's description; 64 words of it, as words.
+        let words = unsafe { std::slice::from_raw_parts(desc as *const u64, 64) };
+        tracing::info!(words = format_args!("{words:x?}"), "VICTORY_FFX_LOG: ffxDispatch");
+    }
+    real(context, desc)
+}
+
+/// `ffxQueryDescGetVersions` (`FFX_API_QUERY_DESC_TYPE_GET_VERSIONS`, 4).
+#[repr(C)]
+struct FfxGetVersions {
+    kind: u64,
+    next: *mut std::ffi::c_void,
+    create_kind: u64,
+    device: *mut std::ffi::c_void,
+    count: *mut u64,
+    ids: *mut u64,
+    names: *mut *const std::ffi::c_char,
+}
+
+/// `ffxOverrideVersion` (`FFX_API_DESC_TYPE_OVERRIDE_VERSION`, 5).
+#[repr(C)]
+struct FfxOverrideVersion {
+    kind: u64,
+    next: *const std::ffi::c_void,
+    version: u64,
+}
+
+/// The upscaler versions the loader offers for an upscale context, by asking
+/// it with `device` (the backend description's device, or none).
+fn ffx_versions(device: *mut std::ffi::c_void) -> Vec<(u64, String)> {
+    // SAFETY: the loader's export of this signature.
+    let query: FfxQuery = unsafe { std::mem::transmute(FFX_REAL[1].load(std::sync::atomic::Ordering::Relaxed)) };
+    let mut count: u64 = 16;
+    let mut ids = [0u64; 16];
+    let mut names = [std::ptr::null::<std::ffi::c_char>(); 16];
+    let mut q = FfxGetVersions {
+        kind: 4,
+        next: std::ptr::null_mut(),
+        create_kind: 0x10000,
+        device,
+        count: &mut count,
+        ids: ids.as_mut_ptr(),
+        names: names.as_mut_ptr(),
+    };
+    let r = query(std::ptr::null_mut(), (&raw mut q).cast());
+    if r != 0 {
+        tracing::info!(result = r, ?device, "VICTORY_FFX_LOG: version list refused");
+        return Vec::new();
+    }
+    (0..count.min(16) as usize)
+        .map(|i| {
+            let name = if names[i].is_null() {
+                String::new()
+            } else {
+                // SAFETY: a name the loader gave.
+                unsafe { std::ffi::CStr::from_ptr(names[i]) }.to_string_lossy().into_owned()
+            };
+            (ids[i], name)
+        })
+        .collect()
+}
+
+extern "C" fn ffx_create_log(context: *mut *mut std::ffi::c_void, desc: *const std::ffi::c_void, memory: *const std::ffi::c_void) -> u32 {
+    // SAFETY: the loader's export of this signature.
+    let real: FfxCreate = unsafe { std::mem::transmute(FFX_REAL[0].load(std::sync::atomic::Ordering::Relaxed)) };
+    let chain = ffx_chain(desc);
+    // The backend description's first word, as the device the list asks for;
+    // then none.
+    let mut device = std::ptr::null_mut();
+    let mut at = desc as *const u64;
+    for _ in 0..8 {
+        if at.is_null() {
+            break;
+        }
+        // SAFETY: the title's description chain.
+        unsafe {
+            if *at == 0x1000002 {
+                device = *at.add(2) as *mut std::ffi::c_void;
+            }
+            at = *at.add(1) as *const u64;
+        }
+    }
+    let mut versions = ffx_versions(device);
+    if versions.is_empty() {
+        versions = ffx_versions(std::ptr::null_mut());
+    }
+    tracing::info!(?versions, "VICTORY_FFX_LOG: upscaler versions offered");
+    // `VICTORY_FSR_VERSION=<major>`: the newest version of that major one.
+    let want = std::env::var("VICTORY_FSR_VERSION").ok();
+    let chosen = want.as_deref().and_then(|major| {
+        versions
+            .iter()
+            .filter(|(_, n)| n.trim_start_matches(|c: char| !c.is_ascii_digit()).starts_with(&format!("{major}.")))
+            .max_by_key(|(id, _)| *id)
+            .cloned()
+    });
+    let r = if let Some((id, name)) = chosen {
+        // In front of the title's chain, which goes on behind it.
+        let first = desc as *mut u64;
+        // SAFETY: the title's first header; its `next` is restored after.
+        unsafe {
+            let next = *first.add(1);
+            let over = Box::new(FfxOverrideVersion { kind: 5, next: next as *const std::ffi::c_void, version: id });
+            *first.add(1) = Box::into_raw(over) as u64;
+            let r = real(context, desc, memory);
+            drop(Box::from_raw(*first.add(1) as *mut FfxOverrideVersion));
+            *first.add(1) = next;
+            tracing::info!(result = r, version = name, "VICTORY_FSR_VERSION: upscaler version chosen");
+            r
+        }
+    } else {
+        real(context, desc, memory)
+    };
+    tracing::info!(result = r, chain, "VICTORY_FFX_LOG: ffxCreateContext");
+    r
+}
+
+extern "C" fn ffx_query_log(context: *mut *mut std::ffi::c_void, desc: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: as above.
+    let real: FfxQuery = unsafe { std::mem::transmute(FFX_REAL[1].load(std::sync::atomic::Ordering::Relaxed)) };
+    let before = ffx_chain(desc);
+    let r = real(context, desc);
+    // A version list: `{header, create type, device, *count, *ids, *names}`.
+    let mut names = String::new();
+    // SAFETY: the description the title passed, as filled in.
+    unsafe {
+        let w = desc as *const u64;
+        if !w.is_null() && *w == 4 {
+            let count = *w.add(4) as *const u64;
+            let list = *w.add(6) as *const *const std::ffi::c_char;
+            if !count.is_null() && !list.is_null() {
+                for i in 0..(*count).min(16) as usize {
+                    let n = *list.add(i);
+                    if !n.is_null() {
+                        names.push_str(&std::ffi::CStr::from_ptr(n).to_string_lossy());
+                        names.push(' ');
+                    }
+                }
+            }
+        }
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+        tracing::info!(result = r, before, names, "VICTORY_FFX_LOG: ffxQuery");
+    }
+    r
+}
+
+fn ffx_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FFX_LOG").is_ok_and(|v| v == "1") || std::env::var_os("VICTORY_FSR_VERSION").is_some()
+    })
+}
+
+fn no_fsr() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NO_FSR").is_ok_and(|v| v == "1"))
+}
+
 impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        if ffx_log()
+            && dll.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox.dll")
+            && let ImportSymbol::Name { name, .. } = symbol
+            && let Some((i, ours)) = match name.as_str() {
+                "ffxCreateContext" => Some((0, ffx_create_log as *const () as usize)),
+                "ffxQuery" => Some((1, ffx_query_log as *const () as usize)),
+                "ffxDispatch" => Some((2, ffx_dispatch_log as *const () as usize)),
+                _ => None,
+            }
+            && let Some(real) = self
+                .dlls
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(dll))
+                .and_then(|(_, image)| image.export_symbol(symbol))
+        {
+            FFX_REAL[i].store(real, std::sync::atomic::Ordering::Relaxed);
+            return Resolution::Found { address: ours, provenance: Provenance::Title };
+        }
+        if no_fsr()
+            && dll.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox.dll")
+            && let ImportSymbol::Name { name, .. } = symbol
+        {
+            let address = match name.as_str() {
+                "ffxCreateContext" => Some(ffx_create_none as *const () as usize),
+                "ffxQuery" => Some(ffx_query_none as *const () as usize),
+                "ffxDispatch" => Some(ffx_dispatch_none as *const () as usize),
+                "ffxDestroyContext" => Some(ffx_destroy_none as *const () as usize),
+                _ => None,
+            };
+            if let Some(address) = address {
+                return Resolution::Found { address, provenance: Provenance::Title };
+            }
+        }
         let found = self.inner.resolve(dll, symbol);
         if found != Resolution::Missing {
             return found;

@@ -1258,7 +1258,9 @@ pub(crate) fn texture_mip_drop() -> u32 {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(0)
-            .min(3);
+            // Up to 5 (it was 3): a texture keeps its two smallest levels
+            // whatever is asked (`drop_for`).
+            .min(5);
         if drop > 0 {
             tracing::info!(
                 mip_drop = drop,

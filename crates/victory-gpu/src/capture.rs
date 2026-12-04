@@ -59,6 +59,12 @@ pub(crate) fn listed(n: u64) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
+    // `VICTORY_CAPTURE_TRACE=0`: listed frames are saved as pictures only
+    // (tracing every draw slows a frame by seconds).
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*TRACE.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_TRACE").is_none_or(|v| v != "0")) {
+        return;
+    }
     let frame = crate::queue::presented() + 1;
     if !listed(frame) {
         // Before the world: the last lines are kept, and written out when
