@@ -189,8 +189,9 @@ const BUILT_SETTINGS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/
 ///    (VILauncher sets switches of its own, some the opposite of what this
 ///    build was tested with), unless `VICTORY_KEEP_ENV=1`;
 /// 3. a `victory-settings.txt` beside the program, or at the root of the
-///    source tree it was built in (the folder with `.victory-root`): the
-///    player's own edits, over everything.
+///    source tree it was built in (the folder with `.victory-root`), or the
+///    file `VICTORY_SETTINGS_FILE` names: the player's own edits, over
+///    everything.
 ///
 /// Each is `NAME=value` lines (`#` starts a comment; `set "NAME=value"` as
 /// in a script works too); `NAME=` with nothing after it unsets `NAME`, so
@@ -202,6 +203,18 @@ fn settings_beside() -> Vec<String> {
     let Ok(exe) = std::env::current_exe() else {
         return changed;
     };
+    // `VICTORY_SETTINGS_FILE` names the player's file instead (relative to
+    // the program's folder): launchers of one folder with settings of their
+    // own (a Series X one beside a Series S one).
+    if let Some(named) = std::env::var_os("VICTORY_SETTINGS_FILE") {
+        let named = std::path::PathBuf::from(named);
+        let path = if named.is_absolute() { named } else { exe.parent().map_or(named.clone(), |d| d.join(&named)) };
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            apply_settings(&text, true, &mut changed);
+            changed.push(format!("(and {})", path.display()));
+        }
+        return changed;
+    }
     for dir in exe.ancestors().skip(1) {
         if let Ok(text) = std::fs::read_to_string(dir.join("victory-settings.txt")) {
             apply_settings(&text, true, &mut changed);
