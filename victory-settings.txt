@@ -1,5 +1,6 @@
-# VIctory 16 GB build - settings read by victory.exe at start (NAME=value; # = comment).
-# Anything already set in the environment wins over this file.
+# VIctory 16 GB build: the settings it was tested with. Built into victory.exe, over what a
+# launcher sets (VICTORY_KEEP_ENV=1 lets the environment win). A copy of this file beside
+# victory.exe wins over both: edit that one. NAME=value; NAME= (empty) = the program's default.
 VICTORY_CONSOLE=series-s
 VICTORY_CARD_BUFFERS_MB=1024
 VICTORY_CARD_WINDOWS_MB=256
@@ -43,3 +44,7 @@ VICTORY_UPLOAD_BAR=1
 VICTORY_SEND_BAR=1
 VICTORY_TEXTURE_KEEP_PERCENT=70
 VICTORY_LOG=info
+# Pinned against launcher switches of the same name (tested values / program defaults):
+VICTORY_WINDOW_IDLE_MS=0
+VICTORY_DYNAMIC_SLOTS=1048576
+VICTORY_TEXTURE_STAGE_MB=

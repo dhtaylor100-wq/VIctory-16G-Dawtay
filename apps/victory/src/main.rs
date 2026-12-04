@@ -178,34 +178,45 @@ fn default_console() -> Console {
     }
 }
 
-/// `victory-settings.txt` beside the program: `NAME=value` lines (`#` starts
-/// a comment), each set as an environment variable unless it is set
-/// already. For launchers that start the program themselves, where a
-/// script's `set` lines would not be run.
 /// The repository's `victory-settings.txt`, as it was when this was built.
 const BUILT_SETTINGS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../victory-settings.txt"));
 
-fn settings_beside() {
-    // Beside the program, else at the root of the source tree it was built
-    // in (the folder with `.victory-root`: a build made from the repository,
-    // as launchers that import it do, runs from `targetelease`).
+/// The settings this build is tuned with, in this order, each over the one
+/// before:
+/// 1. the environment;
+/// 2. the repository's `victory-settings.txt` as it was when this was built
+///    ([`BUILT_SETTINGS`]): over what a launcher sets for programs it runs
+///    (VILauncher sets switches of its own, some the opposite of what this
+///    build was tested with), unless `VICTORY_KEEP_ENV=1`;
+/// 3. a `victory-settings.txt` beside the program, or at the root of the
+///    source tree it was built in (the folder with `.victory-root`): the
+///    player's own edits, over everything.
+///
+/// Each is `NAME=value` lines (`#` starts a comment; `set "NAME=value"` as
+/// in a script works too); `NAME=` with nothing after it unsets `NAME`, so
+/// the program's own default holds.
+fn settings_beside() -> Vec<String> {
+    let mut changed = Vec::new();
+    let keep_env = std::env::var_os("VICTORY_KEEP_ENV").is_some_and(|v| v != "0");
+    apply_settings(BUILT_SETTINGS, !keep_env, &mut changed);
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return changed;
     };
-    let mut text = None;
     for dir in exe.ancestors().skip(1) {
-        if let Ok(t) = std::fs::read_to_string(dir.join("victory-settings.txt")) {
-            text = Some(t);
-            break;
+        if let Ok(text) = std::fs::read_to_string(dir.join("victory-settings.txt")) {
+            apply_settings(&text, true, &mut changed);
+            changed.push(format!("(and {})", dir.join("victory-settings.txt").display()));
+            return changed;
         }
         if dir.join(".victory-root").is_file() {
-            break;
+            return changed;
         }
     }
-    // Else the settings the program was built with (the repository's
-    // `victory-settings.txt`): a launcher that builds the repository may put
-    // the program anywhere (VILauncher: its own target folder).
-    let text = text.unwrap_or_else(|| BUILT_SETTINGS.to_string());
+    changed
+}
+
+/// Sets the variables `text` names: over what is set already if `over`.
+fn apply_settings(text: &str, over: bool, changed: &mut Vec<String>) {
     for line in text.lines() {
         let line = line.trim();
         let line = line.strip_prefix("set ").map_or(line, str::trim);
@@ -217,17 +228,32 @@ fn settings_beside() {
             continue;
         };
         let (name, value) = (name.trim(), value.trim().trim_matches('"'));
-        if name.is_empty() || std::env::var_os(name).is_some() {
+        if name.is_empty() || (!over && std::env::var_os(name).is_some()) {
             continue;
         }
+        let was = std::env::var(name).ok();
+        if let Some(was) = &was
+            && was != value
+        {
+            changed.push(format!("{name} {was} -> {}", if value.is_empty() { "default" } else { value }));
+        }
         // SAFETY: at the start of `main`, before any thread of ours runs.
-        unsafe { std::env::set_var(name, value) };
+        unsafe {
+            if value.is_empty() {
+                std::env::remove_var(name);
+            } else {
+                std::env::set_var(name, value);
+            }
+        }
     }
 }
 
 fn main() -> Result<()> {
-    settings_beside();
+    let changed = settings_beside();
     victory_core::logging::init("info");
+    if !changed.is_empty() {
+        eprintln!("16 GB build settings over what was set before (VICTORY_KEEP_ENV=1: not): {}", changed.join(", "));
+    }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

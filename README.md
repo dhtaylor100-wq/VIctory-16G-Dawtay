@@ -58,8 +58,12 @@ this repository's link, or *Build ZIP* -> the downloaded zip. By hand:
 victory.exe run "<your dump>\game_scarlett_master.exe" --execute
 ```
 
-All tuning is in `victory-settings.txt` next to `victory.exe` (one `NAME=value`
-per line); the zip's README.txt lists the knobs. Needs Windows x64, an AVX2 CPU,
+The tested settings (`victory-settings.txt` at the repository root) are **built
+into victory.exe** and win over switches a launcher sets on its own, so a build
+from this repository runs as tested wherever it lands. The program prints which
+launcher values it replaced at the top of its log. To change a setting, put a
+`victory-settings.txt` beside `victory.exe` (one `NAME=value` per line): that file
+wins over everything. `VICTORY_KEEP_ENV=1` lets the environment win instead. Needs Windows x64, an AVX2 CPU,
 a D3D12 GPU with shader model 6.6 and mesh shaders (tested on AMD RDNA 2), and
 Resizable BAR / Smart Access Memory on. Close other programs while playing.
 
