@@ -48,3 +48,8 @@ VICTORY_LOG=info
 VICTORY_WINDOW_IDLE_MS=0
 VICTORY_DYNAMIC_SLOTS=1048576
 VICTORY_TEXTURE_STAGE_MB=
+# Committed memory pool (from Play-hq, 2026-12-06: far fewer stutters over an hour+):
+# the GPU reads 3x more game memory directly instead of copying it each frame.
+VICTORY_POOL_COMMIT=1
+VICTORY_POOL_CHUNK_MB=32
+VICTORY_INPLACE_SHARED_PERCENT=45
