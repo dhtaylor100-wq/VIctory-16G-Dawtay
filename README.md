@@ -46,6 +46,12 @@ GPU faults) before it reached the world. Added here, over weeks of testing:
   cannot run here and left trails behind everything that moved
   (`crates/victory-gpu/src/upscale.rs`).
 - A fix for rainbow-coloured light patches on foliage (`VICTORY_AMBIENT_HUE`).
+- v1.1: a light TAA in the upscaler (the game's own jitter and motion vectors,
+  variance-clipped so moving things leave no trail); the final 1080p image
+  drawn at your window's size with a sharp bicubic + contrast-adaptive filter
+  instead of Windows' bilinear stretch; sharper textures (`MIP_DROP` 3); the
+  committed memory pool on (the GPU reads 3x more game memory in place: far
+  fewer stutters in an hour-long play).
 - Borderless fullscreen for frame generation; `victory-settings.txt` beside the
   exe for launchers that start it themselves.
 
